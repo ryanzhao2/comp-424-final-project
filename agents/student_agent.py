@@ -5,19 +5,16 @@ import time
 import constants
 
 from agents.agent import Agent
-from constants import ALLOW_MOVES, BOARD_SIZE, MAX_PLIES, OBSTACLE, STEP_TIME_LIMIT, WIN_LENGTH
-from helpers import LINES, Move, check_winner, get_valid_moves, top_view
+from constants import STEP_TIME_LIMIT
+from helpers import LINES, check_winner, get_valid_moves, top_view
 from store import register_agent
-from helpers import (Move, get_valid_moves, execute_move, check_winner,
-                     check_endgame, random_move, copy_state, top_view, LINES)
-from constants import *
-import numpy as np
 
 
 _MATE_SCORE = 1_000_000
 _INFINITY = 2_000_000
 _EXACT, _LOWER, _UPPER = 0, 1, 2
-_WIN_SCORE = _MATE_SCORE
+_BLOCK_CREDIT = 0.90
+_COVERABLE_BLOCK_CREDIT = 0.80
 _LINE_WEIGHTS = {
     3: (0.0, 2.5, 65.0, 0.0),
     4: (0.0, 1.0, 9.0, 95.0, 0.0),
@@ -47,24 +44,29 @@ def _undo_move(board, reserves, player, move):
 
 
 def _evaluate(board, reserves, perspective, lines):
-    """Score open and partly contested lines from `perspective`'s point of view."""
+    """Score lines and positional features from `perspective`'s point of view."""
     owners, sizes = top_view(board)
+    owners, sizes = owners.tolist(), sizes.tolist()
+    reserve_counts = reserves.tolist()
     other = 3 - perspective
     weights = _LINE_WEIGHTS[constants.WIN_LENGTH]
     score = 0.0
 
     for line in lines:
         mine = theirs = 0
+        my_largest = their_largest = -1
         blocked = False
         for r, c in line:
-            owner = int(owners[r, c])
+            owner = owners[r][c]
             if owner == constants.OBSTACLE:
                 blocked = True
                 break
             if owner == perspective:
                 mine += 1
+                my_largest = max(my_largest, sizes[r][c])
             elif owner == other:
                 theirs += 1
+                their_largest = max(their_largest, sizes[r][c])
 
         if blocked:
             continue
@@ -73,28 +75,66 @@ def _evaluate(board, reserves, perspective, lines):
         elif theirs and not mine:
             score -= weights[theirs]
         elif mine and theirs:
-            # A piece can be covered, so a mixed line is not completely dead. It is
-            # much less promising than an uncontested line, though.
-            score += 0.12 * (weights[mine] - weights[theirs])
+            # Mixed lines still matter because a non-large blocker can be covered.
+            score += weights[mine] - weights[theirs]
+            my_block = (_BLOCK_CREDIT if my_largest == constants.LARGE
+                        else _COVERABLE_BLOCK_CREDIT)
+            their_block = (_BLOCK_CREDIT if their_largest == constants.LARGE
+                           else _COVERABLE_BLOCK_CREDIT)
+            score += my_block * weights[theirs] - their_block * weights[mine]
 
     # A small positional term breaks ties between otherwise equal line patterns.
     # The four central cells participate in more possible winning lines.
-    for r in range(4):
-        for c in range(4):
-            owner = int(owners[r, c])
+    center_min = (constants.BOARD_SIZE - 1) // 2
+    center_max = constants.BOARD_SIZE // 2
+    for r in range(constants.BOARD_SIZE):
+        for c in range(constants.BOARD_SIZE):
+            owner = owners[r][c]
             if owner not in (1, 2):
                 continue
             sign = 1.0 if owner == perspective else -1.0
-            if 1 <= r <= 2 and 1 <= c <= 2:
+            if center_min <= r <= center_max and center_min <= c <= center_max:
                 score += sign * 0.30
-            size = int(sizes[r, c])
+            size = sizes[r][c]
             score += sign * (0.04 * size)
 
     # Retaining larger pieces leaves more ways to cover opposing tops later.
     for size, value in ((1, 0.06), (2, 0.14)):
-        score += value * (int(reserves[perspective, size]) - int(reserves[other, size]))
+        score += value * (reserve_counts[perspective][size]
+                          - reserve_counts[other][size])
 
     return score
+
+
+def _can_win_next(board, reserves, side, lines, context):
+    """Return whether `side` has a legal move that wins immediately."""
+    owners, _ = top_view(board)
+    owners = owners.tolist()
+    targets = set()
+    for line in lines:
+        missing = [(r, c) for r, c in line if owners[r][c] != side]
+        if len(missing) == 1:
+            r, c = missing[0]
+            if owners[r][c] != constants.OBSTACLE:
+                targets.add((r, c))
+
+    if not targets:
+        return False
+
+    _time_check(context, force=True)
+    moves = get_valid_moves(board, reserves, side)
+    for index, move in enumerate(moves):
+        if index & 7 == 0:
+            _time_check(context, force=True)
+        if move.dest not in targets:
+            continue
+        _make_move(board, reserves, side, move)
+        try:
+            if check_winner(board, side) == side:
+                return True
+        finally:
+            _undo_move(board, reserves, side, move)
+    return False
 
 
 def _time_check(context, force=False):
@@ -246,12 +286,6 @@ class StudentAgent(Agent):
         super().__init__()
         self.name = "StudentAgent"
         self._turns_taken = 0
-        self._rock_announced = False
-
-    def _return_move(self, move, player, ply):
-        """Print the selected move before returning it."""
-        print(f"{self.name} P{player} ply {ply + 1}: {move}", flush=True)
-        return move
 
     def step(self, board, reserves, player, opponent):
         """Return the Move you want to play.
@@ -269,58 +303,69 @@ class StudentAgent(Agent):
         self._turns_taken += 1
 
         moves = get_valid_moves(board, reserves, player)
-
-        if not self._rock_announced:
-            for r in range(BOARD_SIZE):
-                for c in range(BOARD_SIZE):
-                    if board[r, c, 0] == constants.OBSTACLE:
-                        print(f"Rock at ({r}, {c})", flush=True)
-                        self._rock_announced = True
-                        break
-                if self._rock_announced:
-                    break
+        if not moves:
+            return None
 
         lines = LINES[constants.WIN_LENGTH]
         budget = max(0.05, min(STEP_TIME_LIMIT - 0.20, STEP_TIME_LIMIT * 0.84))
         context = {"deadline": start + budget, "nodes": 0}
         table = {}
 
-        # Score every root action once. Besides improving alpha-beta move order,
-        # this immediately returns a win and remembers a safe fallback.
-        scored = []
+        # Score root actions once. Keep moves that allow an immediate opponent win
+        # as fallbacks only when no safe move exists.
+        safe_scored = []
+        unsafe_scored = []
         fallback = moves[0]
         fallback_score = -_INFINITY
+        safe_fallback = None
+        safe_fallback_score = -_INFINITY
         try:
             for index, move in enumerate(moves):
                 _make_move(board, reserves, player, move)
                 try:
                     winner = check_winner(board, player)
                     if winner == player:
-                        return self._return_move(move, player, ply)
+                        return move
                     if winner == opponent:
                         score = -_MATE_SCORE + (ply + 1)
+                        unsafe = True
                     elif ply + 1 >= constants.MAX_PLIES:
                         score = 0.0
+                        unsafe = False
+                    elif _can_win_next(board, reserves, opponent, lines, context):
+                        score = _evaluate(board, reserves, player, lines)
+                        unsafe = True
                     else:
                         score = _evaluate(board, reserves, player, lines)
+                        unsafe = False
                 finally:
                     _undo_move(board, reserves, player, move)
 
                 if score > fallback_score:
                     fallback, fallback_score = move, score
-                scored.append((score, index, move))
+                entry = (score, index, move)
+                if unsafe:
+                    unsafe_scored.append(entry)
+                else:
+                    safe_scored.append(entry)
+                    if score > safe_fallback_score:
+                        safe_fallback, safe_fallback_score = move, score
                 if index & 7 == 7:
                     _time_check(context, force=True)
         except TimeoutError:
-            return self._return_move(fallback, player, ply)
+            return safe_fallback if safe_fallback is not None else fallback
 
+        scored = safe_scored if safe_scored else unsafe_scored
+        if safe_scored:
+            fallback = safe_fallback
         scored.sort(key=lambda item: (item[0], -item[1]), reverse=True)
         ordered_root = [item[2] for item in scored]
         best_move = fallback
 
         # Keep only fully completed iterations. A timeout in a deeper iteration
         # cannot replace a legal move with a partially searched result.
-        depth = 1
+        # The root actions were already scored statically above, so start at depth 2.
+        depth = 2
         while depth <= constants.MAX_PLIES - ply:
             iteration_best = best_move
             iteration_score = -_INFINITY
@@ -356,6 +401,8 @@ class StudentAgent(Agent):
             # Search the previous iteration's best move first next time.
             ordered_root.remove(best_move)
             ordered_root.insert(0, best_move)
+            if iteration_score >= _MATE_SCORE - constants.MAX_PLIES:
+                break
             depth += 1
 
-        return self._return_move(best_move, player, ply)
+        return best_move
