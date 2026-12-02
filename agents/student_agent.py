@@ -9,8 +9,6 @@ from constants import STEP_TIME_LIMIT
 from helpers import LINES, get_valid_moves
 from store import register_agent
 
-# Turn false on submission for stack trace off
-_DEBUG_DEPTH = True
 _MATE_SCORE = 1_000_000
 _MATE_THRESHOLD = _MATE_SCORE - 1000
 _MAX_TABLE_SIZE = 200_000
@@ -18,6 +16,7 @@ _TT_REPLACEMENT_SAMPLE = 128
 _TT_AGE_PENALTY = 4
 _INFINITY = 2_000_000
 _ASPIRATION_WINDOW = 64.0  # evaluation points around the previous completed score
+_REPEAT_MOVE_PENALTY = 5_000.0
 _EXACT, _LOWER, _UPPER = 0, 1, 2
 _LINE_WEIGHTS = {
     3: (0.0, 2.5, 65.0, 0.0),
@@ -98,7 +97,8 @@ def _probe_table(table, board_hash, depth, alpha, beta, ply, extension_used,
                  context):
     """Look up a cached position; returns (hit, score, alpha, beta, preferred_move)."""
     context["tt_probes"] += 1
-    table_key = (board_hash, extension_used)
+    # The ply matters because the 100-ply draw cap changes a position's value near game end.
+    table_key = (board_hash, ply, extension_used)
     entry = table.get(table_key)
     if entry is None:
         return False, 0.0, alpha, beta, None
@@ -160,8 +160,9 @@ def _find_tt_victim(table, generation):
 def _store_in_table(table, board_hash, depth, best_score,
                     alpha_original, beta_original, best_move, ply,
                     extension_used, context):
-    """Save a position separately for each remaining extension allowance."""
-    table_key = (board_hash, extension_used)
+    """Save a position separately for each ply and remaining extension allowance."""
+    # A repeated board at a later ply has fewer moves before the mandatory draw.
+    table_key = (board_hash, ply, extension_used)
     generation = context["tt_generation"]
     score_to_store = best_score
     if score_to_store > _MATE_THRESHOLD:
@@ -394,6 +395,13 @@ def _move_priority(stacks, top_owner, top_size, side, move, ply, preferred, cont
                     score -= 8_000
                 break
 
+    return score
+
+
+def _avoid_repeated_root_moves(score, move, repeated_moves):
+    """Discourage actions already tried from a root position that has repeated."""
+    if move in repeated_moves and abs(score) < _MATE_THRESHOLD:
+        return score - _REPEAT_MOVE_PENALTY
     return score
 
 
@@ -841,7 +849,7 @@ def _alpha_beta(stacks, top_owner, top_size, reserves, side, depth, alpha, beta,
 def _search_root_iteration(stacks, top_owner, top_size, reserves, root_player,
                            opponent, ordered_moves, depth, alpha, beta, ply,
                            lines, context, table, root_hash, zobrist,
-                           recent_hashes):
+                           repeated_moves):
     """Search one root iteration within the supplied alpha-beta window."""
     best_score = -_INFINITY
     best_move = ordered_moves[0]
@@ -874,11 +882,7 @@ def _search_root_iteration(stacks, top_owner, top_size, reserves, root_player,
                 move, undo_info, context["owner_masks"], context["cell_bits"]
             )
 
-        if next_hash in recent_hashes:
-            if 5.0 < score < _MATE_THRESHOLD:
-                score -= 3.0
-            elif -_MATE_THRESHOLD < score < -5.0:
-                score += 3.0
+        score = _avoid_repeated_root_moves(score, move, repeated_moves)
         if score > best_score:
             best_score, best_move = score, move
         alpha = max(alpha, best_score)
@@ -902,7 +906,7 @@ class StudentAgent(Agent):
         self._square_weights = None
         self._killers = [[None, None] for _ in range(constants.MAX_PLIES + 4)]
         self._history = [{}, {}]
-        self._recent_hashes = []
+        self._root_move_history = {}
 
     def _init_board_tables(self, board):
         board_size = constants.BOARD_SIZE
@@ -991,9 +995,9 @@ class StudentAgent(Agent):
         stacks, top_owner, top_size, res_py = self._convert_state(board, reserves)
         owner_masks = _build_owner_masks(top_owner, self._cell_bits)
         root_hash = _compute_board_hash(stacks, res_py, player, *self._zobrist)
-        self._recent_hashes.append(root_hash)
-        if len(self._recent_hashes) > 8:
-            self._recent_hashes.pop(0)
+        previous_root_moves = self._root_move_history.get(root_hash, set())
+        # If every legal action was tried already, reset the tabu set and choose the best one again.
+        repeated_moves = previous_root_moves if len(previous_root_moves) < len(moves) else set()
 
         lines = self._active_lines
         budget = max(0.05, min(STEP_TIME_LIMIT - 0.20, STEP_TIME_LIMIT * 0.84))
@@ -1042,6 +1046,7 @@ class StudentAgent(Agent):
                     else:
                         score = _evaluate(stacks, top_owner, top_size, res_py,
                                           player, opponent, lines, self._square_weights)
+                    score = _avoid_repeated_root_moves(score, move, repeated_moves)
                 finally:
                     _undo_move(
                         stacks, top_owner, top_size, res_py, player, move,
@@ -1054,6 +1059,7 @@ class StudentAgent(Agent):
                 if index & 7 == 7:
                     _time_check(context, force=True)
         except TimeoutError:
+            self._root_move_history.setdefault(root_hash, set()).add(fallback)
             return move_map[fallback]
 
         scored.sort(key=lambda item: (item[0], -item[1]), reverse=True)
@@ -1079,7 +1085,7 @@ class StudentAgent(Agent):
                         stacks, top_owner, top_size, res_py, player, opponent,
                         ordered_root, depth, search_alpha, search_beta, ply,
                         lines, context, table, root_hash, self._zobrist,
-                        self._recent_hashes
+                        repeated_moves
                     )
                     failed_low = (iteration_score <= search_alpha
                                   and search_alpha > -_INFINITY)
@@ -1104,18 +1110,5 @@ class StudentAgent(Agent):
                 break
             depth += 1
 
-        if _DEBUG_DEPTH:
-            elapsed = time.perf_counter() - start
-            print(
-                f"[{self.name} P{player} ply {ply + 1}] "
-                f"depth={completed_depth} nodes={context['nodes']} "
-                f"aspiration_researches={aspiration_researches} "
-                f"tt_size={len(table)} tt_probes={context['tt_probes']} "
-                f"tt_hits={context['tt_hits']} tt_cutoffs={context['tt_cutoffs']} "
-                f"tt_stores={context['tt_stores']} tt_clears={context['tt_clears']} "
-                f"tt_evictions={context['tt_evictions']} "
-                f"tt_rejections={context['tt_rejections']} "
-                f"time={elapsed:.2f}s",
-                flush=True,
-            )
+        self._root_move_history.setdefault(root_hash, set()).add(best_move)
         return move_map[best_move]
