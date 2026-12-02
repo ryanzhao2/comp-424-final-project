@@ -48,6 +48,7 @@ def _init_zobrist():
         )
         for _ in range(3)
     )
+    # Opponent
     zobrist_turn = rng.getrandbits(64)
     return zobrist_board, zobrist_reserves, zobrist_turn
 
@@ -59,10 +60,12 @@ def _next_hash(board_hash, reserves, side, move, zobrist_board, zobrist_reserves
 
     next_hash = board_hash ^ zobrist_board[dest_row][dest_col][size][side] ^ zobrist_turn
 
+    # Placement move
     if src is None:
         old_count = reserves[side][size]
         next_hash ^= zobrist_reserves[side][size][old_count]
         next_hash ^= zobrist_reserves[side][size][old_count - 1]
+    # Board move
     else:
         src_row, src_col = src
         next_hash ^= zobrist_board[src_row][src_col][size][side]
@@ -99,11 +102,13 @@ def _probe_table(table, board_hash, depth, alpha, beta, ply):
 
     entry_depth, entry_score, entry_bound, preferred = entry
 
+    # Turn node mating patterns into ply based mating patterns
     if entry_score > _MATE_THRESHOLD:
         entry_score -= ply
     elif entry_score < -_MATE_THRESHOLD:
         entry_score += ply
 
+    # Reuse bound if searched ATLEAST as deep as expected
     if entry_depth >= depth:
         if entry_bound == _EXACT:
             return True, entry_score, alpha, beta, preferred
@@ -114,6 +119,7 @@ def _probe_table(table, board_hash, depth, alpha, beta, ply):
         if alpha >= beta:
             return True, entry_score, alpha, beta, preferred
 
+    # Otherwise checked preferred first to prune more nodes
     return False, 0.0, alpha, beta, preferred
 
 
@@ -147,7 +153,8 @@ def _store_in_table(table, board_hash, depth, best_score,
 
 
 def _check_winner(top_owner, last_mover, lines):
-    """Pure-Python equivalent of helpers.check_winner."""
+    """Pure-Python implementation of helpers.check_winner."""
+    # Check opponent first
     other = 3 - last_mover
     for line in lines:
         won = True
@@ -172,9 +179,11 @@ def _check_winner(top_owner, last_mover, lines):
 
 def _get_valid_moves(top_owner, top_size, reserves, side, board_size, num_sizes,
                      allow_moves, obstacle):
-    """Pure-Python equivalent of helpers.get_valid_moves returning (src, dest, size)."""
+    """Pure-Python implementation of get_valid_moves returning (src, dest, size)."""
     moves = []
     res = reserves[side]
+
+    # Reserve placements: (None, dest, size)
     for size in range(num_sizes):
         if res[size] > 0:
             for r in range(board_size):
@@ -184,6 +193,7 @@ def _get_valid_moves(top_owner, top_size, reserves, side, board_size, num_sizes,
                     if row_owner[c] != obstacle and row_size[c] < size:
                         moves.append((None, (r, c), size))
 
+    # Board moves: lift top piece from (sr, sc) onto smaller/empty (dr, dc)
     if allow_moves:
         for sr in range(board_size):
             s_owner = top_owner[sr]
@@ -212,9 +222,11 @@ def _move_priority(stacks, top_owner, top_size, side, move, ply, preferred, cont
     opponent = 3 - side
     score = 0
 
+    # Prefer gobbling opponent pieces (especially larger ones)
     if dest_owner == opponent:
         score += 50_000 + dest_size * 5_000
 
+    # Killer moves from sibling cutoffs at this ply
     killers = context["killers"][ply]
     if move == killers[0]:
         score += 30_000
@@ -224,6 +236,7 @@ def _move_priority(stacks, top_owner, top_size, side, move, ply, preferred, cont
     score += context["history"][side - 1].get(move, 0)
     score += int(context["square_weights"][dest_row][dest_col] * 50) + size * 30
 
+    # Penalize lifting off an opponent piece (revealing it)
     if src is not None:
         src_row, src_col = src
         cell = stacks[src_row][src_col]
@@ -251,6 +264,7 @@ def _make_move(stacks, top_owner, top_size, reserves, player, move):
     if src is None:
         reserves[player][size] -= 1
     else:
+        # Reveal next smaller piece underneath source, if any
         sr, sc = src
         cell = stacks[sr][sc]
         cell[size] = 0
@@ -304,13 +318,11 @@ def _evaluate(stacks, top_owner, top_size, reserves, perspective, side_to_move,
     opp_res_total = reserves[other][0] + opp_res_med + opp_res_large
 
     score = 0.0
-    my_board_large = 0
-    opp_board_large = 0
-    my_board_med = 0
-    opp_board_med = 0
-    my_board_total = 0
-    opp_board_total = 0
+    my_board_large = opp_board_large = 0
+    my_board_med = opp_board_med = 0
+    my_board_total = opp_board_total = 0
 
+    # Single board pass: square control, dynamic Medium immunity, and trapped pieces
     for r in range(board_size):
         row_owner = top_owner[r]
         row_size = top_size[r]
@@ -356,6 +368,7 @@ def _evaluate(stacks, top_owner, top_size, reserves, perspective, side_to_move,
     my_has_fork = opp_has_fork = False
     first_my_threat = first_opp_threat = None
 
+    # Line pass: score line potential & detect open threats and forks
     for line in lines:
         mine = theirs = 0
         my_largest = their_largest = -1
@@ -388,6 +401,7 @@ def _evaluate(stacks, top_owner, top_size, reserves, perspective, side_to_move,
                 my_missing = (r, c)
                 opp_missing = (r, c)
 
+        # Unblocked own line
         if mine and not theirs:
             value = weights[mine]
             if my_largest == constants.LARGE:
@@ -401,6 +415,7 @@ def _evaluate(stacks, top_owner, top_size, reserves, perspective, side_to_move,
                     elif my_missing != first_my_threat:
                         my_has_fork = True
 
+        # Unblocked opponent line
         elif theirs and not mine:
             value = weights[theirs]
             if their_largest == constants.LARGE:
@@ -414,6 +429,7 @@ def _evaluate(stacks, top_owner, top_size, reserves, perspective, side_to_move,
                     elif opp_missing != first_opp_threat:
                         opp_has_fork = True
 
+        # Contested line: non-Large blockers can still be gobbled
         elif mine and theirs:
             if their_largest < constants.LARGE:
                 my_can_cover = (
@@ -462,11 +478,13 @@ def _evaluate(stacks, top_owner, top_size, reserves, perspective, side_to_move,
     if opp_has_fork:
         score -= 350.0
 
+    # Tempo bonus (amplified when the side to move holds an active threat)
     if side_to_move == perspective:
         score += 0.40 + (25.0 if my_has_threat else 0.0)
     else:
         score -= 0.40 + (25.0 if opp_has_threat else 0.0)
 
+    # Reserve piece value (Large pieces kept in reserve provide gobble threat)
     for owner, sign in ((perspective, 1.0), (other, -1.0)):
         large_count = reserves[owner][constants.LARGE]
         med_count = reserves[owner][constants.MEDIUM]
@@ -541,6 +559,7 @@ def _alpha_beta(stacks, top_owner, top_size, reserves, side, depth, alpha, beta,
         context["allow_moves"], context["obstacle"]
     )
     if not moves:
+        # With board moves allowed, no legal moves is a loss; otherwise pass or draw
         if context["allow_moves"]:
             return (-_MATE_SCORE + ply) if side == root_player else (_MATE_SCORE - ply)
 
@@ -561,6 +580,7 @@ def _alpha_beta(stacks, top_owner, top_size, reserves, side, depth, alpha, beta,
     best_move = None
     best_score = -_INFINITY if maximizing else _INFINITY
 
+    # Search TT move before sorting siblings
     if preferred is not None and preferred in moves:
         best_score = _search_child(stacks, top_owner, top_size, reserves, side,
                                    preferred, depth, alpha, beta, root_player,
@@ -577,6 +597,7 @@ def _alpha_beta(stacks, top_owner, top_size, reserves, side, depth, alpha, beta,
             return best_score
         moves = [move for move in moves if move != preferred]
 
+    # Skip move-priority sorting at frontier nodes (depth == 1)
     ordered = moves if depth == 1 else sorted(
         moves,
         key=lambda move: _move_priority(
