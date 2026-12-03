@@ -11,12 +11,12 @@ from store import register_agent
 
 _MATE_SCORE = 1_000_000
 _MATE_THRESHOLD = _MATE_SCORE - 1000
+_MAX_TACTICAL_EXTENSIONS = 2
 _MAX_TABLE_SIZE = 200_000
-_TT_REPLACEMENT_SAMPLE = 128
+_TT_REPLACEMENT_SAMPLE = 16
 _TT_AGE_PENALTY = 4
 _INFINITY = 2_000_000
 _ASPIRATION_WINDOW = 64.0  # evaluation points around the previous completed score
-_REPEAT_MOVE_PENALTY = 5_000.0
 _EXACT, _LOWER, _UPPER = 0, 1, 2
 _LINE_WEIGHTS = {
     3: (0.0, 2.5, 65.0, 0.0),
@@ -299,27 +299,16 @@ def _has_any_legal_move(top_owner, top_size, reserves, side, board_size,
 
 
 def _find_immediate_win(stacks, top_owner, top_size, reserves, side, lines,
-                        context):
+                        context, candidate_targets=None):
     """Find a legal move that completes a line for `side`, if one exists."""
     board_size = context["board_size"]
     num_sizes = context["num_sizes"]
-    obstacle = context["obstacle"]
     allow_moves = context["allow_moves"]
 
-    candidate_targets = set()
-    for line in lines:
-        missing = None
-        complete = True
-        for row, col in line:
-            if top_owner[row][col] != side:
-                if missing is not None:
-                    complete = False
-                    break
-                missing = (row, col)
-        if complete and missing is not None:
-            row, col = missing
-            if top_owner[row][col] != obstacle:
-                candidate_targets.add(missing)
+    if candidate_targets is None:
+        candidate_targets = _immediate_threat_targets(
+            top_owner, top_size, reserves, side, context
+        )
 
     if not candidate_targets:
         return None
@@ -344,7 +333,9 @@ def _find_immediate_win(stacks, top_owner, top_size, reserves, side, lines,
                             and top_size[row][col] < size):
                         candidates.append(((src_row, src_col), (row, col), size))
 
-    for move in candidates:
+    for index, move in enumerate(candidates):
+        if index & 7 == 7:
+            _time_check(context, force=True)
         undo_info = _make_move(
             stacks, top_owner, top_size, reserves, side, move,
             context["owner_masks"], context["cell_bits"]
@@ -360,6 +351,205 @@ def _find_immediate_win(stacks, top_owner, top_size, reserves, side, lines,
                 context["owner_masks"], context["cell_bits"]
             )
     return None
+
+
+def _immediate_threat_targets(top_owner, top_size, reserves, side, context):
+    """Return legal one-move line targets using owner and line bitmasks."""
+    num_sizes = context["num_sizes"]
+    max_available_size = -1
+    for size in range(num_sizes - 1, -1, -1):
+        if reserves[side][size] > 0:
+            max_available_size = size
+            break
+
+    if context["allow_moves"] and max_available_size < num_sizes - 1:
+        for row in range(context["board_size"]):
+            for col in range(context["board_size"]):
+                if (top_owner[row][col] == side
+                        and top_size[row][col] > max_available_size):
+                    max_available_size = top_size[row][col]
+                    if max_available_size == num_sizes - 1:
+                        break
+            if max_available_size == num_sizes - 1:
+                break
+    if max_available_size < 0:
+        return ()
+
+    own_mask = context["owner_masks"][side]
+    targets = set()
+    for line_mask in context["line_masks"]:
+        missing = line_mask & ~own_mask
+        if missing and not (missing & (missing - 1)):
+            cell_index = missing.bit_length() - 1
+            row, col = divmod(cell_index, context["board_size"])
+            if top_size[row][col] < max_available_size:
+                targets.add((row, col))
+    return tuple(targets)
+
+
+def _potential_line_targets(top_owner, side, context):
+    """Return cells that complete an opponent line, ignoring whether a piece can reach them."""
+    own_mask = context["owner_masks"][side]
+    targets = set()
+    for line_mask in context["line_masks"]:
+        missing = line_mask & ~own_mask
+        if missing and not (missing & (missing - 1)):
+            cell_index = missing.bit_length() - 1
+            targets.add(divmod(cell_index, context["board_size"]))
+    return targets
+
+
+def _find_immediate_win_targets(stacks, top_owner, top_size, reserves, side,
+                                context, candidate_targets, max_targets=2):
+    """Return up to `max_targets` distinct cells with a verified immediate win."""
+    board_size = context["board_size"]
+    num_sizes = context["num_sizes"]
+    winning_targets = []
+    candidate_index = 0
+
+    for row, col in sorted(candidate_targets):
+        target_size = top_size[row][col]
+        candidates = [
+            (None, (row, col), size)
+            for size in range(target_size + 1, num_sizes)
+            if reserves[side][size] > 0
+        ]
+        if context["allow_moves"]:
+            for src_row in range(board_size):
+                for src_col in range(board_size):
+                    if top_owner[src_row][src_col] != side:
+                        continue
+                    size = top_size[src_row][src_col]
+                    if size > target_size:
+                        candidates.append(((src_row, src_col), (row, col), size))
+
+        for move in candidates:
+            if candidate_index & 7 == 7:
+                _time_check(context, force=True)
+            candidate_index += 1
+            undo_info = _make_move(
+                stacks, top_owner, top_size, reserves, side, move,
+                context["owner_masks"], context["cell_bits"]
+            )
+            try:
+                if _check_winner(
+                    context["owner_masks"], side, context["line_masks"]
+                ) == side:
+                    winning_targets.append((row, col))
+                    break
+            finally:
+                _undo_move(
+                    stacks, top_owner, top_size, reserves, side, move, undo_info,
+                    context["owner_masks"], context["cell_bits"]
+                )
+
+        if len(winning_targets) >= max_targets:
+            break
+
+    return tuple(winning_targets)
+
+
+def _partition_defenses(stacks, top_owner, top_size, reserves, side, moves,
+                        ply, lines, context, groups=None,
+                        existing_opponent_threat=True):
+    """Group moves by whether they stop an opponent's current one-move win."""
+    if groups is None:
+        groups = {
+            "forks": [], "threats": [], "safe": [],
+            "threatened": [], "revealing": [],
+        }
+    opponent_potential_targets = set()
+    opponent_revealing_sources = set()
+    if not existing_opponent_threat:
+        opponent_potential_targets = _potential_line_targets(
+            top_owner, 3 - side, context
+        )
+        # A source may uncover an opponent piece and create a threat at another cell.
+        # Precompute these once: many legal moves can share the same source square.
+        for row in range(context["board_size"]):
+            for col in range(context["board_size"]):
+                if top_owner[row][col] != side:
+                    continue
+                for under_size in range(top_size[row][col] - 1, -1, -1):
+                    under_owner = stacks[row][col][under_size]
+                    if under_owner != 0:
+                        if under_owner == 3 - side:
+                            opponent_revealing_sources.add((row, col))
+                        break
+
+    for index, move in enumerate(moves):
+        if index & 7 == 7:
+            _time_check(context, force=True)
+        undo_info = _make_move(
+            stacks, top_owner, top_size, reserves, side, move,
+            context["owner_masks"], context["cell_bits"]
+        )
+        try:
+            winner = _check_winner(
+                context["owner_masks"], side, context["line_masks"]
+            )
+            if winner == 3 - side:
+                groups["revealing"].append(move)
+            elif winner == side or ply + 1 >= context["max_plies"]:
+                groups["safe"].append(move)
+            else:
+                src = move[0]
+                must_check = (
+                    existing_opponent_threat
+                    or (src is not None and (
+                        src in opponent_potential_targets
+                        or src in opponent_revealing_sources
+                    ))
+                )
+
+                candidate_targets = (
+                    _immediate_threat_targets(
+                        top_owner, top_size, reserves, 3 - side, context
+                    )
+                    if must_check else ()
+                )
+                opponent_threat = (
+                    bool(candidate_targets)
+                    and _find_immediate_win(
+                        stacks, top_owner, top_size, reserves, 3 - side,
+                        lines, context, candidate_targets
+                    ) is not None
+                )
+                if opponent_threat:
+                    groups["threatened"].append(move)
+                else:
+                    groups["safe"].append(move)
+                    own_targets = _immediate_threat_targets(
+                        top_owner, top_size, reserves, side, context
+                    )
+                    if own_targets:
+                        winning_targets = _find_immediate_win_targets(
+                            stacks, top_owner, top_size, reserves, side,
+                            context, own_targets
+                        )
+                        if len(winning_targets) >= 2:
+                            groups["forks"].append(move)
+                        elif winning_targets:
+                            groups["threats"].append(move)
+        finally:
+            _undo_move(
+                stacks, top_owner, top_size, reserves, side, move, undo_info,
+                context["owner_masks"], context["cell_bits"]
+            )
+    return groups
+
+
+def _order_defense_groups(groups, moves, priority=None):
+    """Order verified forks and threats within the tactically safe choices."""
+    remaining = set(moves)
+    ordered = []
+    for group_name in ("forks", "threats", "safe", "threatened", "revealing"):
+        group = [move for move in groups[group_name] if move in remaining]
+        if priority is not None:
+            group.sort(key=priority, reverse=True)
+        ordered.extend(group)
+        remaining.difference_update(group)
+    return ordered
 
 
 def _move_priority(stacks, top_owner, top_size, side, move, ply, preferred, context):
@@ -395,13 +585,6 @@ def _move_priority(stacks, top_owner, top_size, side, move, ply, preferred, cont
                     score -= 8_000
                 break
 
-    return score
-
-
-def _avoid_repeated_root_moves(score, move, repeated_moves):
-    """Discourage actions already tried from a root position that has repeated."""
-    if move in repeated_moves and abs(score) < _MATE_THRESHOLD:
-        return score - _REPEAT_MOVE_PENALTY
     return score
 
 
@@ -746,19 +929,30 @@ def _alpha_beta(stacks, top_owner, top_size, reserves, side, depth, alpha, beta,
                 board_hash ^ zobrist[2], zobrist, ext
             )
 
-        if _find_immediate_win(
-            stacks, top_owner, top_size, reserves, side, lines, context
+        own_targets = _immediate_threat_targets(
+            top_owner, top_size, reserves, side, context
+        )
+        if own_targets and _find_immediate_win(
+            stacks, top_owner, top_size, reserves, side, lines, context,
+            own_targets
         ) is not None:
             return (_MATE_SCORE - (ply + 1) if side == root_player
                     else -_MATE_SCORE + (ply + 1))
 
-        score = _evaluate(stacks, top_owner, top_size, reserves, root_player,
-                          side, lines, context["square_weights"])
-        if ext == 0 and abs(score) >= 85.0:
+        opponent_targets = ()
+        if ext < _MAX_TACTICAL_EXTENSIONS:
+            opponent_targets = _immediate_threat_targets(
+                top_owner, top_size, reserves, 3 - side, context
+            )
+        if opponent_targets and _find_immediate_win(
+            stacks, top_owner, top_size, reserves, 3 - side, lines, context,
+            opponent_targets
+        ) is not None:
             depth = 1
-            ext = 1
+            ext += 1
         else:
-            return score
+            return _evaluate(stacks, top_owner, top_size, reserves, root_player,
+                             side, lines, context["square_weights"])
 
     alpha_original, beta_original = alpha, beta
 
@@ -790,11 +984,47 @@ def _alpha_beta(stacks, top_owner, top_size, reserves, side, depth, alpha, beta,
                            lines, context, table, board_hash ^ zobrist[2],
                            zobrist, ext)
 
+    defense_groups = None
+    winning_targets = _immediate_threat_targets(
+        top_owner, top_size, reserves, side, context
+    )
+    if winning_targets:
+        winning_move = _find_immediate_win(
+            stacks, top_owner, top_size, reserves, side, lines, context,
+            winning_targets
+        )
+        if winning_move is not None:
+            return (_MATE_SCORE - (ply + 1) if side == root_player
+                    else -_MATE_SCORE + (ply + 1))
+
+    if depth <= 2:
+        opponent_targets = _immediate_threat_targets(
+            top_owner, top_size, reserves, 3 - side, context
+        )
+        if opponent_targets and _find_immediate_win(
+            stacks, top_owner, top_size, reserves, 3 - side, lines, context,
+            opponent_targets
+        ) is not None:
+            defense_groups = _partition_defenses(
+                stacks, top_owner, top_size, reserves, side, moves, ply,
+                lines, context
+            )
+
     maximizing = side == root_player
     best_move = None
     best_score = -_INFINITY if maximizing else _INFINITY
 
-    if preferred is not None and preferred in moves:
+    preferred_group = None
+    if defense_groups is not None:
+        preferred_group = next((group_name for group_name in (
+            "forks", "threats", "safe", "threatened", "revealing"
+        ) if defense_groups[group_name]), None)
+    preferred_can_leapfrog = (
+        defense_groups is None
+        or (preferred_group is not None
+            and preferred in defense_groups[preferred_group])
+    )
+    if preferred is not None and preferred in moves and preferred_can_leapfrog:
         best_score = _search_child(stacks, top_owner, top_size, reserves, side,
                                    preferred, depth, alpha, beta, root_player,
                                    ply, lines, context, table, board_hash,
@@ -811,13 +1041,21 @@ def _alpha_beta(stacks, top_owner, top_size, reserves, side, depth, alpha, beta,
             return best_score
         moves = [move for move in moves if move != preferred]
 
-    ordered = moves if depth == 1 else sorted(
-        moves,
-        key=lambda move: _move_priority(
-            stacks, top_owner, top_size, side, move, ply, None, context
-        ),
-        reverse=True,
-    )
+    if defense_groups is not None:
+        ordered = _order_defense_groups(
+            defense_groups, moves,
+            priority=lambda move: _move_priority(
+                stacks, top_owner, top_size, side, move, ply, preferred, context
+            ),
+        )
+    else:
+        ordered = moves if depth == 1 else sorted(
+            moves,
+            key=lambda move: _move_priority(
+                stacks, top_owner, top_size, side, move, ply, None, context
+            ),
+            reverse=True,
+        )
     for move in ordered:
         score = _search_child(stacks, top_owner, top_size, reserves, side,
                               move, depth, alpha, beta, root_player, ply,
@@ -848,8 +1086,7 @@ def _alpha_beta(stacks, top_owner, top_size, reserves, side, depth, alpha, beta,
 
 def _search_root_iteration(stacks, top_owner, top_size, reserves, root_player,
                            opponent, ordered_moves, depth, alpha, beta, ply,
-                           lines, context, table, root_hash, zobrist,
-                           repeated_moves):
+                           lines, context, table, root_hash, zobrist):
     """Search one root iteration within the supplied alpha-beta window."""
     best_score = -_INFINITY
     best_move = ordered_moves[0]
@@ -882,7 +1119,6 @@ def _search_root_iteration(stacks, top_owner, top_size, reserves, root_player,
                 move, undo_info, context["owner_masks"], context["cell_bits"]
             )
 
-        score = _avoid_repeated_root_moves(score, move, repeated_moves)
         if score > best_score:
             best_score, best_move = score, move
         alpha = max(alpha, best_score)
@@ -906,7 +1142,6 @@ class StudentAgent(Agent):
         self._square_weights = None
         self._killers = [[None, None] for _ in range(constants.MAX_PLIES + 4)]
         self._history = [{}, {}]
-        self._root_move_history = {}
 
     def _init_board_tables(self, board):
         board_size = constants.BOARD_SIZE
@@ -979,6 +1214,9 @@ class StudentAgent(Agent):
     def step(self, board, reserves, player, opponent):
         """Return the Move you want to play within STEP_TIME_LIMIT."""
         start = time.perf_counter()
+        # The referee skips a turn only when placements are the sole action. A skipped player
+        # cannot become able to place later: placements only increase cell top sizes and reduce
+        # reserves. Thus every invocation of this agent is exactly two plies after its prior one.
         ply = 2 * self._turns_taken + player - 1
         self._turns_taken += 1
 
@@ -995,9 +1233,6 @@ class StudentAgent(Agent):
         stacks, top_owner, top_size, res_py = self._convert_state(board, reserves)
         owner_masks = _build_owner_masks(top_owner, self._cell_bits)
         root_hash = _compute_board_hash(stacks, res_py, player, *self._zobrist)
-        previous_root_moves = self._root_move_history.get(root_hash, set())
-        # If every legal action was tried already, reset the tabu set and choose the best one again.
-        repeated_moves = previous_root_moves if len(previous_root_moves) < len(moves) else set()
 
         lines = self._active_lines
         budget = max(0.05, min(STEP_TIME_LIMIT - 0.20, STEP_TIME_LIMIT * 0.84))
@@ -1026,44 +1261,61 @@ class StudentAgent(Agent):
         }
         table = self._table
 
-        scored = []
-        fallback = moves[0]
-        fallback_score = -_INFINITY
+        static_root = sorted(
+            moves,
+            key=lambda move: _move_priority(
+                stacks, top_owner, top_size, player, move, ply, None, context
+            ),
+            reverse=True,
+        )
+        fallback = static_root[0]
         try:
-            for index, move in enumerate(moves):
-                undo_info = _make_move(
-                    stacks, top_owner, top_size, res_py, player, move,
-                    owner_masks, self._cell_bits
+            winning_move = None
+            winning_targets = _immediate_threat_targets(
+                top_owner, top_size, res_py, player, context
+            )
+            if winning_targets:
+                winning_move = _find_immediate_win(
+                    stacks, top_owner, top_size, res_py, player, lines, context,
+                    winning_targets
                 )
-                try:
-                    winner = _check_winner(owner_masks, player, self._line_masks)
-                    if winner == player:
-                        return move_map[move]
-                    if winner == opponent:
-                        score = -_MATE_SCORE + (ply + 1)
-                    elif ply + 1 >= constants.MAX_PLIES:
-                        score = 0.0
-                    else:
-                        score = _evaluate(stacks, top_owner, top_size, res_py,
-                                          player, opponent, lines, self._square_weights)
-                    score = _avoid_repeated_root_moves(score, move, repeated_moves)
-                finally:
-                    _undo_move(
-                        stacks, top_owner, top_size, res_py, player, move,
-                        undo_info, owner_masks, self._cell_bits
-                    )
+            if winning_move is not None:
+                return move_map[winning_move]
 
-                if score > fallback_score:
-                    fallback, fallback_score = move, score
-                scored.append((score, index, move))
-                if index & 7 == 7:
-                    _time_check(context, force=True)
+            existing_threat_targets = _immediate_threat_targets(
+                top_owner, top_size, res_py, opponent, context
+            )
+            existing_opponent_threat = (
+                bool(existing_threat_targets)
+                and _find_immediate_win(
+                    stacks, top_owner, top_size, res_py, opponent, lines,
+                    context, existing_threat_targets
+                ) is not None
+            )
+            groups = {
+                "forks": [], "threats": [], "safe": [],
+                "threatened": [], "revealing": [],
+            }
+            try:
+                groups = _partition_defenses(
+                    stacks, top_owner, top_size, res_py, player, static_root,
+                    ply, lines, context, groups,
+                    existing_opponent_threat=existing_opponent_threat
+                )
+            except TimeoutError:
+                # Partial classification cannot prove that an unchecked move is unsafe.
+                known_safe = (
+                    groups["forks"] or groups["threats"] or groups["safe"]
+                )
+                if known_safe:
+                    fallback = known_safe[0]
+                return move_map[fallback]
         except TimeoutError:
-            self._root_move_history.setdefault(root_hash, set()).add(fallback)
             return move_map[fallback]
 
-        scored.sort(key=lambda item: (item[0], -item[1]), reverse=True)
-        ordered_root = [item[2] for item in scored]
+        ordered_root = _order_defense_groups(groups, static_root)
+        if ordered_root:
+            fallback = ordered_root[0]
         best_move = fallback
 
         completed_depth = 1
@@ -1084,8 +1336,7 @@ class StudentAgent(Agent):
                     iteration_score, iteration_best = _search_root_iteration(
                         stacks, top_owner, top_size, res_py, player, opponent,
                         ordered_root, depth, search_alpha, search_beta, ply,
-                        lines, context, table, root_hash, self._zobrist,
-                        repeated_moves
+                        lines, context, table, root_hash, self._zobrist
                     )
                     failed_low = (iteration_score <= search_alpha
                                   and search_alpha > -_INFINITY)
@@ -1110,5 +1361,4 @@ class StudentAgent(Agent):
                 break
             depth += 1
 
-        self._root_move_history.setdefault(root_hash, set()).add(best_move)
         return move_map[best_move]
